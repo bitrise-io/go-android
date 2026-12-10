@@ -1,14 +1,45 @@
 package androidartifact
 
 import (
-	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
-	"github.com/bitrise-io/go-android/v2/metaparser/github"
 	"github.com/bitrise-io/go-utils/v2/mocks"
 	"github.com/stretchr/testify/mock"
 )
+
+const (
+	sampleArtifactsRepoURL = "https://github.com/bitrise-io/sample-artifacts.git"
+	// Pinned so that changes in sample-artifacts can't break these tests.
+	sampleArtifactsCommit = "fb5bf3b40dcb9de243e1fbd2780f7f1765cbbafe"
+)
+
+// checkoutSampleArtifacts fetches only the given files of the public
+// sample-artifacts repo: a depth 1 fetch of the pinned commit without blobs,
+// then a sparse checkout that downloads just the blobs of these files.
+// The full repo is ~300 MB, so a plain clone would be much slower.
+// It returns the directory of the checkout.
+func checkoutSampleArtifacts(t *testing.T, paths ...string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %s\n%s", args, err, out)
+		}
+	}
+
+	git("init", "--quiet")
+	git("remote", "add", "origin", sampleArtifactsRepoURL)
+	git(append([]string{"sparse-checkout", "set", "--no-cone"}, paths...)...)
+	git("fetch", "--quiet", "--depth", "1", "--filter", "blob:none", "origin", sampleArtifactsCommit)
+	git("checkout", "--quiet", "FETCH_HEAD")
+
+	return dir
+}
 
 const testArtifactAndroidManifest string = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" android:versionCode="1" android:versionName="1.0" package="com.example.birmachera.myapplication">
 	<uses-sdk android:minSdkVersion="17" android:targetSdkVersion="28"></uses-sdk>
@@ -82,25 +113,16 @@ func TestGetAPKInfoWithFallback(t *testing.T) {
 			},
 		},
 	}
+
+	var apkPaths []string
+	for _, tt := range tests {
+		apkPaths = append(apkPaths, tt.apkPath)
+	}
+	artifactsDir := checkoutSampleArtifacts(t, apkPaths...)
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Faster than cloning repo
-			contents, err := github.FetchFile(
-				"bitrise-io",
-				"sample-artifacts",
-				tt.apkPath,
-				"master",
-				os.Getenv("GITHUB_TOKEN"),
-			)
-			if err != nil {
-				t.Fatalf("failed to fetch test artifact: %s", err)
-			}
-
-			tmpDir := t.TempDir()
-			apkPath := filepath.Join(tmpDir, "test.apk")
-			if err := os.WriteFile(apkPath, contents, os.ModePerm); err != nil {
-				t.Fatalf("failed to write file, error: %s", err)
-			}
+			apkPath := filepath.Join(artifactsDir, tt.apkPath)
 
 			got, err := GetAPKInfoWithFallback(tLogger, cmdFactory, sdkModel, apkPath)
 			if (err != nil) != tt.wantErr {
